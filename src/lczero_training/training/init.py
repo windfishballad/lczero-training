@@ -2,7 +2,7 @@ import gzip
 import logging
 import os
 import sys
-from typing import Optional
+from typing import Any, Optional, cast
 
 import orbax.checkpoint as ocp
 from flax import nnx
@@ -14,12 +14,59 @@ from lczero_training.convert.leela_to_jax import (
     leela_to_jax,
 )
 from lczero_training.convert.leela_to_modelconfig import leela_to_modelconfig
+from lczero_training.model.loss_function import RMOB_SCORE_BUCKETS
+from lczero_training.model.model import LczeroModel
 from lczero_training.training.state import TrainingState
 from proto import hlo_pb2, net_pb2
 from proto.model_config_pb2 import ModelConfig
 from proto.root_config_pb2 import RootConfig
 
 logger = logging.getLogger(__name__)
+
+# Input plane with the reset mobility accrual. It was all zeros before, so what
+# the networks have as its weights means nothing.
+_ACCRUAL_PLANE = 110
+
+
+def _without_new_buckets(
+    expected: ModelConfig, leela: ModelConfig
+) -> tuple[ModelConfig, list[str]]:
+    """Removes from the expected config the categorical outputs which the lc0
+    network doesn't have. Returns the config and the names of these heads."""
+    result = ModelConfig()
+    result.CopyFrom(expected)
+    leela_buckets = {
+        head.name: head.num_categorical_buckets for head in leela.value_head
+    }
+    new_heads = []
+    for head in result.value_head:
+        if (
+            head.num_categorical_buckets > 0
+            and leela_buckets.get(head.name) == 0
+        ):
+            head.ClearField("num_categorical_buckets")
+            new_heads.append(head.name)
+    return result, new_heads
+
+
+def _add_categorical_outputs(
+    model_state: nnx.State, config: ModelConfig, head_names: list[str]
+) -> None:
+    """Adds newly initialized categorical outputs to an imported network. The
+    other outputs of the network don't change."""
+    new_state = nnx.state(LczeroModel(config=config, rngs=nnx.Rngs(params=42)))
+    buckets = {
+        head.name: head.num_categorical_buckets for head in config.value_head
+    }
+    for name in head_names:
+        logger.info(f"Adding {buckets[name]} categorical outputs to {name}")
+        head = cast(Any, model_state["value_heads"])[name]
+        new_head = cast(Any, new_state["value_heads"])[name]
+        head["categorical"] = new_head["categorical"]
+    if "winner" in head_names and buckets["winner"] == RMOB_SCORE_BUCKETS:
+        logger.info("Adding the reset mobility accrual to the inputs")
+        kernel = cast(Any, model_state["embedding"])["embedding"]["kernel"]
+        kernel.value = kernel.value.at[_ACCRUAL_PLANE].set(0.0)
 
 
 def _load_lc0_model_state(
@@ -37,7 +84,10 @@ def _load_lc0_model_state(
     leela_config = leela_to_modelconfig(
         lc0_weights, hlo_pb2.XlaShapeProto.F32, compute_dtype
     )
-    if leela_config != expected_config:
+    expected_lc0_config, new_heads = _without_new_buckets(
+        expected_config, leela_config
+    )
+    if leela_config != expected_lc0_config:
         if ignore_config_mismatch:
             logger.warning(
                 "The provided lczero model configuration "
@@ -56,6 +106,8 @@ def _load_lc0_model_state(
         weights_dtype=hlo_pb2.XlaShapeProto.F32, compute_dtype=compute_dtype
     )
     model_state = leela_to_jax(lc0_weights, import_options)
+    if new_heads and not ignore_config_mismatch:
+        _add_categorical_outputs(model_state, expected_config, new_heads)
     return model_state, lc0_weights.training_params.training_steps
 
 

@@ -9,6 +9,7 @@ from jax.scipy.special import xlogy
 from lczero_training.training.state import TrainingSample
 from lczero_training.training.utils import make_weights_mask
 from proto.training_config_pb2 import (
+    RMOB_SCORE,
     LossConfig,
     MovesLeftLossConfig,
     PolicyLossConfig,
@@ -19,6 +20,12 @@ from proto.training_config_pb2 import (
 )
 
 from .model import LczeroModel, ModelPrediction
+
+
+# Reset mobility scores: from a mate (0) to being mated (24), with G6 or more
+# and draws in the middle. Networks with a categorical output of this size on
+# their winner head also have the accrual as their input plane 110.
+RMOB_SCORE_BUCKETS = 25
 
 
 def _compute_q_from_wdl(wdl_logits: jax.Array) -> jax.Array:
@@ -332,7 +339,7 @@ class MovesLeftLoss(LossBase):
     ) -> jax.Array:
         movesleft_pred = predictions.movesleft[self.head_name]
         # Extract movesleft from sample.
-        # sample.values shape: [6, 3], component 2 is movesleft.
+        # sample.values shape: [7, 3], component 2 is movesleft.
         movesleft_targets = sample.values[self.value_type, 2]
 
         # Scale the loss to similar range as other losses.
@@ -387,6 +394,29 @@ class ValueCategoricalLoss(LossBase):
     def __init__(self, config: ValueCategoricalLossConfig) -> None:
         super().__init__(config)
         self.value_type = config.value_type
+        self.no_mate_weight = config.no_mate_weight or 1.0
+        if self.no_mate_weight != 1.0 and self.value_type != RMOB_SCORE:
+            raise ValueError("no_mate_weight is only for RMOB_SCORE.")
+
+    def _rmob_loss(self, logits: jax.Array, target: jax.Array) -> jax.Array:
+        # The target already is a class, -1 if a blunder made it unknown, and
+        # NaN if the frame doesn't have it. Training with data of the wrong kind
+        # must not go unnoticed.
+        assert logits.shape[-1] == RMOB_SCORE_BUCKETS
+        known = target >= 0
+        bucket = jnp.where(known, target, 0).astype(jnp.int32)
+        log_probs = jax.nn.log_softmax(logits)
+        log_prob = log_probs[bucket]
+        # -log(p) = -log(p(no mate)) - log(p / p(no mate)).
+        no_mate = jax.nn.logsumexp(log_probs[1:-1])
+        is_mate = (bucket == 0) | (bucket == RMOB_SCORE_BUCKETS - 1)
+        loss = jnp.where(
+            is_mate,
+            -log_prob,
+            -no_mate - self.no_mate_weight * (log_prob - no_mate),
+        )
+        loss = jnp.where(known, loss, 0.0)
+        return jnp.where(jnp.isnan(target), jnp.nan, loss)
 
     def __call__(
         self,
@@ -399,9 +429,12 @@ class ValueCategoricalLoss(LossBase):
 
         # Get target Q value from sample.
         target_q = sample.values[self.value_type, 0]
+        num_buckets = categorical_logits.shape[-1]
+
+        if self.value_type == RMOB_SCORE:
+            return self._rmob_loss(categorical_logits, target_q)
 
         # Convert Q to bucket index: map [-1, 1) to [0, num_buckets).
-        num_buckets = categorical_logits.shape[-1]
         bucket_index = jnp.floor((target_q + 1.0) / 2.0 * num_buckets).astype(
             jnp.int32
         )

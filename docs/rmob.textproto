@@ -3,6 +3,9 @@
 #  - The winner head gets 25 categorical outputs: the probability of each reset
 #    mobility score, from which lc0 computes the value of a position. Its WDL
 #    learns the same scores, as W = 2^(-2G) and D for the rest.
+#  - Before a random blunder, the result is the one of another game which goes on
+#    with the best move (--rmob-forks). Without it, the WDL learns the value of
+#    the search, and the 25 outputs learn nothing from the position.
 #  - Input plane 110, which was not used, has the reset mobility accrual.
 #  - The frames are in the V7 format, and there is no rescorer: lc0 has already
 #    used the tablebases, and the rescorer only knows the normal rules.
@@ -109,9 +112,11 @@ training {
       illegal_moves: MASK
       type: KL
     }
-    # The scores of the games. The WDL has the same information.
+    # The scores of the games. The WDL has the same information. Most games end
+    # with a mate, so the exact scores of the others count more (not tuned).
     value_categorical {
       head_name: "winner" metric_name: "rmob" weight: 1.0 value_type: RMOB_SCORE
+      no_mate_weight: 3.0
     }
     value { head_name: "winner" metric_name: "winner" weight: 0.3 value_type: RESULT }
     value { head_name: "st" metric_name: "st" weight: 0.3 value_type: ST }

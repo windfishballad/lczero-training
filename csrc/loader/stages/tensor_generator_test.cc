@@ -3,6 +3,8 @@
 
 #include "loader/stages/tensor_generator.h"
 
+#include <cmath>
+#include <iterator>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -113,13 +115,13 @@ class TensorGeneratorTest : public ::testing::Test {
     EXPECT_EQ(probs_tensor->shape()[0], batch_size);
     EXPECT_EQ(probs_tensor->shape()[1], 1858);
 
-    // Verify values tensor: (batch_size, 6, 3)
+    // Verify values tensor: (batch_size, 7, 3)
     const auto* values_tensor =
         dynamic_cast<const TypedTensor<float>*>(tensors[2].get());
     ASSERT_NE(values_tensor, nullptr);
     EXPECT_EQ(values_tensor->shape().size(), 3);
     EXPECT_EQ(values_tensor->shape()[0], batch_size);
-    EXPECT_EQ(values_tensor->shape()[1], 6);
+    EXPECT_EQ(values_tensor->shape()[1], 7);
     EXPECT_EQ(values_tensor->shape()[2], 3);
   }
 
@@ -142,7 +144,7 @@ class TensorGeneratorTest : public ::testing::Test {
         EXPECT_FLOAT_EQ(probs_slice[j], frame.probabilities[j]);
       }
 
-      // Verify values tensor [batch, 6, 3] with raw q/d/m values
+      // Verify values tensor [batch, 7, 3] with raw q/d/m values
       // Index 0: result (q=0.5, d=0.2, m=42.5)
       auto values_slice = values_tensor->slice({static_cast<ssize_t>(i)});
       EXPECT_FLOAT_EQ(values_slice[0 * 3 + 0], 0.5f);   // result_q
@@ -367,6 +369,51 @@ TEST_F(TensorGeneratorTest, VerifiesQDConversion) {
   // Verify best values: q=-0.2, d=0.1 (raw values, no WDL conversion)
   EXPECT_FLOAT_EQ(values_slice[1 * 3 + 0], -0.2f);  // best_q
   EXPECT_FLOAT_EQ(values_slice[1 * 3 + 1], 0.1f);   // best_d
+}
+
+TEST_F(TensorGeneratorTest, ResetMobility) {
+  struct Case {
+    float accrual, score, plane, score_class;
+    float unknown = 0.0f;
+  };
+  const Case cases[] = {
+      {0, 127, 0.0f, 0},               // Mate.
+      {116, -127, 1.0f / 12, 24},      // G5.5 secured, but mated.
+      {-125, -125, -10.0f / 12, 22},   // -G1
+      {125, 126, 10.0f / 12, 1},       // Stalemate.
+      {115, 115, 0.0f, 12},            // G6
+      {0, 0, 0.0f, 12},                // Draw.
+      {-116, -116, -1.0f / 12, 13},    // -G5.5
+      {-125, 127, -10.0f / 12, -1, 1}, // Before a blunder.
+  };
+  config_.set_batch_size(std::size(cases) + 1);
+  TensorGenerator generator(config_);
+  generator.SetInputs({input_queue_.get()});
+  generator.Start();
+
+  auto producer = input_queue_->CreateProducer();
+  for (const Case& c : cases) {
+    FrameType frame = CreateTestFrame();
+    frame.reserved[0] = c.accrual;
+    frame.reserved[1] = c.score;
+    frame.reserved[2] = 1.0f;
+    frame.reserved[4] = c.unknown;
+    producer.Put(frame);
+  }
+  producer.Put(CreateTestFrame());  // Without reset mobility.
+  producer.Close();
+
+  auto tensors = generator.output_queue()->Get();
+  const auto* planes = dynamic_cast<const TypedTensor<float>*>(tensors[0].get());
+  const auto* values = dynamic_cast<const TypedTensor<float>*>(tensors[2].get());
+  for (ssize_t i = 0; i < std::ssize(cases); ++i) {
+    EXPECT_FLOAT_EQ(planes->slice({i})[110 * 64], cases[i].plane) << i;
+    EXPECT_FLOAT_EQ(planes->slice({i})[111 * 64 - 1], cases[i].plane) << i;
+    EXPECT_FLOAT_EQ(values->slice({i})[6 * 3], cases[i].score_class) << i;
+  }
+  const ssize_t last = std::ssize(cases);
+  EXPECT_FLOAT_EQ(planes->slice({last})[110 * 64], 0.0f);
+  EXPECT_TRUE(std::isnan(values->slice({last})[6 * 3]));
 }
 
 }  // namespace training

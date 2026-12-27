@@ -32,13 +32,14 @@ class TrainingSample:
     Fields:
         inputs: Input planes tensor [112, 8, 8]
         probabilities: Policy probabilities tensor [1858]
-        values: Combined values tensor [6, 3] where:
+        values: Combined values tensor [7, 3] where:
             - Index 0: result [result_q, result_d, plies_left]
             - Index 1: best [best_q, best_d, best_m]
             - Index 2: played [played_q, played_d, played_m]
             - Index 3: orig [orig_q, orig_d, orig_m] (may contain NaN)
             - Index 4: root [root_q, root_d, root_m]
             - Index 5: st [q_st, d_st, NaN]
+            - Index 6: reset mobility [score class, NaN, NaN]
     """
 
     inputs: jax.Array
@@ -54,13 +55,14 @@ class TrainingBatch:
     Fields:
         inputs: Input planes tensor [batch, 112, 8, 8]
         probabilities: Policy probabilities tensor [batch, 1858]
-        values: Combined values tensor [batch, 6, 3] where:
+        values: Combined values tensor [batch, 7, 3] where:
             - Index 0: result [result_q, result_d, plies_left]
             - Index 1: best [best_q, best_d, best_m]
             - Index 2: played [played_q, played_d, played_m]
             - Index 3: orig [orig_q, orig_d, orig_m] (may contain NaN)
             - Index 4: root [root_q, root_d, root_m]
             - Index 5: st [q_st, d_st, NaN]
+            - Index 6: reset mobility [score class, NaN, NaN]
     """
 
     inputs: Union[jax.Array, jshard.NamedSharding]

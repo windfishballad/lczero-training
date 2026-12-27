@@ -3,6 +3,7 @@
 
 #include "loader/stages/tensor_generator.h"
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -19,6 +20,35 @@
 
 namespace lczero {
 namespace training {
+namespace {
+
+// Reset mobility: the reserved fields of the frames which lc0 writes have the
+// accrual [0] and the score of the game [1], both for the side to move, and 1
+// [2] if they are used. See src/rmob/accrual.h in lc0: a score s is G = (127 -
+// |s|) / 2, negative if the side to move concedes it, and there are 25 classes,
+// from a mate (0) to being mated (24), with G6 or more and draws in the middle.
+constexpr int kRmobNoScoreClass = 12;
+
+int RmobScoreClass(float score) {
+  const int twice_g = 127 - static_cast<int>(std::abs(score));
+  if (score == 0.0f || twice_g >= kRmobNoScoreClass) return kRmobNoScoreClass;
+  return score > 0 ? twice_g : 2 * kRmobNoScoreClass - twice_g;
+}
+
+// Frames before a random blunder have 1 in [4]: the score of the game says
+// nothing about them.
+constexpr float kRmobUnknownScore = -1.0f;
+
+bool HasRmob(const FrameType& frame) { return frame.reserved[2] == 1.0f; }
+
+float RmobAccrualPlane(const FrameType& frame) {
+  if (!HasRmob(frame)) return 0.0f;
+  return static_cast<float>(kRmobNoScoreClass -
+                            RmobScoreClass(frame.reserved[0])) /
+         kRmobNoScoreClass;
+}
+
+}  // namespace
 
 TensorGenerator::TensorGenerator(const TensorGeneratorConfig& config)
     : SingleInputStage<TensorGeneratorConfig, InputType>(config),
@@ -90,7 +120,7 @@ TensorTuple TensorGenerator::ConvertFramesToTensors(
   const size_t batch_size = frames.size();
   constexpr size_t kNumPlanes = 112;
   constexpr size_t kNumPolicyMoves = 1858;
-  constexpr size_t kNumValueTypes = 6;
+  constexpr size_t kNumValueTypes = 7;
   constexpr size_t kValuesPerType = 3;
 
   TensorTuple result;
@@ -112,8 +142,9 @@ TensorTuple TensorGenerator::ConvertFramesToTensors(
   }
   result.push_back(std::move(probs_tensor));
 
-  // Index 2: Values (batch_size, 6, 3) with [q, d, m] for each type.
-  // [0]: result, [1]: best, [2]: played, [3]: orig, [4]: root, [5]: st
+  // Index 2: Values (batch_size, 7, 3) with [q, d, m] for each type.
+  // [0]: result, [1]: best, [2]: played, [3]: orig, [4]: root, [5]: st,
+  // [6]: reset mobility
   auto values_tensor =
       std::make_unique<TypedTensor<float>>(std::initializer_list<size_t>{
           batch_size, kNumValueTypes, kValuesPerType});
@@ -156,6 +187,16 @@ TensorTuple TensorGenerator::ConvertFramesToTensors(
     st_slice[0] = frame.q_st;
     st_slice[1] = frame.d_st;
     st_slice[2] = std::numeric_limits<float>::quiet_NaN();
+
+    // Index 6: reset mobility [score class, NaN, NaN], NaN without it, -1 if
+    // the score is unknown.
+    auto rmob_slice = batch_slice.subspan(6 * kValuesPerType, kValuesPerType);
+    absl::c_fill(rmob_slice, std::numeric_limits<float>::quiet_NaN());
+    if (HasRmob(frame)) {
+      rmob_slice[0] = frame.reserved[4] == 1.0f
+                          ? kRmobUnknownScore
+                          : RmobScoreClass(frame.reserved[1]);
+    }
   }
   result.push_back(std::move(values_tensor));
 
@@ -191,8 +232,8 @@ void TensorGenerator::ProcessPlanes(const std::vector<FrameType>& frames,
         {107, static_cast<float>(frame.castling_them_oo)},
         {108, static_cast<float>(frame.side_to_move_or_enpassant)},
         {109, static_cast<float>(frame.rule50_count) / 99.0f},
-        {110, 0.0f},  // All zeros (constant plane).
-        {111, 1.0f},  // All ones (constant plane).
+        {110, RmobAccrualPlane(frame)},  // Zero without reset mobility.
+        {111, 1.0f},                     // All ones (constant plane).
     };
 
     for (const auto& [plane_num, value] : meta_planes) {

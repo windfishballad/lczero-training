@@ -119,6 +119,9 @@ enum ValueType {
   ORIG = 3;
   ROOT = 4;
   ST = 5;
+  // Reset mobility score of the game, only for a categorical value loss on a
+  // head with 25 buckets, and with frames which have it.
+  RMOB_SCORE = 6;
 }
 
 message OptimisticPolicyConfig {
@@ -185,6 +188,11 @@ message ValueCategoricalLossConfig {
   string metric_name = 2;
   float weight = 3;
   ValueType value_type = 4;
+  // Only for RMOB_SCORE. The loss is the one of "mate, being mated or neither",
+  // plus this weight times the one of the exact score in the games without a
+  // mate. More than 1 gives these rarer games more influence, without changing
+  // the predicted probability of a mate. 0 is the same as 1.
+  float no_mate_weight = 5;
 }
 
 // Stochastic Weight Averaging configuration.
