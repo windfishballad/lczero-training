@@ -1,0 +1,122 @@
+# Fine-tuning of T3-512x15x16h for reset mobility, on self-play games of lc0
+# (lc0 selfplay --training=true --rmob-paths=...). Compared to a normal config:
+#  - The winner head gets 25 categorical outputs: the probability of each reset
+#    mobility score, from which lc0 computes the value of a position. Its WDL
+#    learns the same scores, as W = 2^(-2G) and D for the rest.
+#  - Input plane 110, which was not used, has the reset mobility accrual.
+#  - The frames are in the V7 format, and there is no rescorer: lc0 has already
+#    used the tablebases, and the rescorer only knows the normal rules.
+# Start from T3 with: lc0-init --config=... --lczero_model=t3-512x15x16h...pb.gz
+name: "rmob-t3"
+data_loader {
+  stage {
+    name: "file_path_provider"
+    file_path_provider { directory: "/path/to/games" }
+  }
+  stage {
+    name: "chunk_source_loader"
+    input: "file_path_provider"
+    chunk_source_loader { threads: 2 frame_format: V7TrainingData }
+  }
+  stage {
+    name: "shuffling_chunk_pool"
+    input: "chunk_source_loader"
+    shuffling_chunk_pool { chunk_pool_size: 500000 chunk_loading_threads: 4 }
+  }
+  stage {
+    name: "chunk_unpacker"
+    input: "shuffling_chunk_pool"
+    chunk_unpacker { threads: 2 position_sampling_rate: 0.03 }
+  }
+  stage {
+    name: "shuffling_frame_sampler"
+    input: "chunk_unpacker"
+    shuffling_frame_sampler { threads: 1 reservoir_size_per_thread: 500000 }
+  }
+  stage {
+    name: "tensor_generator"
+    input: "shuffling_frame_sampler"
+    tensor_generator { threads: 2 batch_size: 1024 }
+  }
+  output: "tensor_generator"
+}
+model {
+  defaults {
+    compute_dtype: BF16
+    activation: ACTIVATION_MISH
+    ffn_activation: ACTIVATION_MISH
+  }
+  embedding { dense_size: 512 embedding_size: 512 dff: 1024 }
+  encoder {
+    num_blocks: 15
+    dff: 1024
+    d_model: 512
+    heads: 16
+    smolgen {
+      hidden_channels: 32
+      hidden_size: 256
+      gen_size: 256
+      activation: ACTIVATION_SWISH
+    }
+  }
+  shared_policy_embedding_size: 512
+  policy_head { name: "vanilla" d_model: 512 }
+  policy_head { name: "soft" d_model: 256 }
+  value_head {
+    name: "winner"
+    num_channels: 128
+    num_categorical_buckets: 25  # Not in T3, lc0-init adds it.
+  }
+  value_head {
+    name: "st"
+    num_channels: 64
+    has_error_output: true
+    num_categorical_buckets: 16
+  }
+  movesleft_head { name: "main" num_channels: 32 }
+}
+training {
+  schedule { steps_per_network: 1000 chunks_per_network: 10000 }
+  lr_schedule { starting_step: 0 duration_steps: 0 lr: 0.0001 }
+  checkpoint { path: "/path/to/checkpoint" max_to_keep: 5 }
+  optimizer {
+    nadamw {
+      beta_1: 0.9 beta_2: 0.98 epsilon: 1e-7 weight_decay: 0.0001
+      decay_selector {
+        rule { match: "**/bias" include: false }
+        rule { match: "**/ln*/**" include: false }
+        rule { match: "**/embedding/embedding/**" include: false }
+        rule { match: "**/policy_heads/**" include: true }
+        rule { match: "**/value_heads/**" include: true }
+        rule { match: "**/movesleft_heads/**" include: true }
+        otherwise_include: false
+      }
+    }
+    # Warm-up: only the new output learns. To go on with the whole network,
+    # remove this part, and start again with lc0-init and a new checkpoint from
+    # the exported network: the checkpoints of the warm-up have another format.
+    freeze_selector {
+      rule { match: "**/value_heads/winner/categorical/**" include: false }
+      otherwise_include: true
+    }
+  }
+  max_grad_norm: 10.0
+  swa { period_steps: 100 num_averages: 10 }
+  losses {
+    policy {
+      head_name: "vanilla"
+      weight: 1.0
+      illegal_moves: MASK
+      type: KL
+    }
+    # The scores of the games. The WDL has the same information.
+    value_categorical {
+      head_name: "winner" metric_name: "rmob" weight: 1.0 value_type: RMOB_SCORE
+    }
+    value { head_name: "winner" metric_name: "winner" weight: 0.3 value_type: RESULT }
+    value { head_name: "st" metric_name: "st" weight: 0.3 value_type: ST }
+    value_error { head_name: "st" weight: 1.0 value_type: ST }
+    movesleft { head_name: "main" weight: 0.3 value_type: RESULT }
+  }
+}
+export { destination_filename: "/path/to/nets/rmob-t3-{step:08d}.pb.gz" }
