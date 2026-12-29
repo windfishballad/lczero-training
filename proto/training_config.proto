@@ -159,6 +159,18 @@ message PolicyLossConfig {
   // Values <= 0 disable the adjustment and keep raw targets.
   float temperature = 6;
   OptimisticPolicyConfig optimistic = 7;
+  // If set, what learns to predict the visits is the blend of this policy with
+  // the one of another network which doesn't change. The games need both, from
+  // "lc0 teach --output=both:DIRECTORY".
+  PolicyBlendConfig blend = 8;
+}
+
+// As in lc0 with --rmob-weights: (1 - share) * other + share * this.
+message PolicyBlendConfig {
+  float share = 1;
+  // Of this network's policy (--rmob-policy-softmax-temp), 1 if not set. The
+  // temperature of the other one is already in the games.
+  float temperature = 2;
 }
 
 message ValueLossConfig {

@@ -1,3 +1,4 @@
+import dataclasses
 from typing import Dict, List, Optional, Sequence, Tuple, Union, cast
 
 import jax
@@ -213,6 +214,22 @@ class ValueLoss(LossBase):
         return value_cross_entropy
 
 
+def _unpack_policies(packed: jax.Array) -> Tuple[jax.Array, jax.Array]:
+    """Splits what PackPolicies() of "lc0 teach" has put in one float.
+
+    Returns the visits, still -1 for illegal moves, and the policy of the
+    other network. Both are normalized again, as they were rounded.
+    """
+    packed = jnp.asarray(packed, dtype=jnp.float32)
+    legal = packed >= 0
+    high = jnp.floor(jnp.maximum(packed, 0) / 4096)
+    visits = high / 4095
+    other = jnp.square((jnp.maximum(packed, 0) - high * 4096) / 4095)
+    visits = visits / jnp.maximum(jnp.sum(visits, axis=-1, keepdims=True), 1e-9)
+    other = other / jnp.maximum(jnp.sum(other, axis=-1, keepdims=True), 1e-9)
+    return jnp.where(legal, visits, -1.0), other
+
+
 class PolicyLoss(LossBase):
     def __init__(self, config: PolicyLossConfig):
         super().__init__(config)
@@ -226,6 +243,15 @@ class PolicyLoss(LossBase):
         if temperature <= 0:
             temperature = 1.0
         self._temperature = temperature
+
+        self._blend_share: Optional[float] = None
+        if config.HasField("blend"):
+            if not 0 < config.blend.share < 1:
+                raise ValueError("The share of the blend must be in (0, 1).")
+            if config.illegal_moves != PolicyLossConfig.MASK:
+                raise ValueError("The blend needs illegal_moves: MASK.")
+            self._blend_share = config.blend.share
+            self._blend_temperature = config.blend.temperature or 1.0
 
         # Store optimistic config if present.
         if config.HasField("optimistic"):
@@ -288,6 +314,12 @@ class PolicyLoss(LossBase):
         sample: TrainingSample,
     ) -> jax.Array:
         policy_pred = predictions.policy[self.head_name]
+        other_policy = None
+        if self._blend_share is not None:
+            # The packed values need all the bits of a float32.
+            policy_pred = policy_pred.astype(jnp.float32)
+            visits, other_policy = _unpack_policies(sample.probabilities)
+            sample = dataclasses.replace(sample, probabilities=visits)
         # Extract probabilities from sample.
         policy_targets = jnp.asarray(
             sample.probabilities, dtype=policy_pred.dtype
@@ -301,12 +333,24 @@ class PolicyLoss(LossBase):
         # Apply temperature scaling and renormalization if needed.
         policy_targets = self._apply_temperature_and_normalize(policy_targets)
 
-        cross_entropy = cast(
-            jax.Array,
-            optax.safe_softmax_cross_entropy(
-                logits=policy_pred, labels=policy_targets
-            ),
-        )
+        if other_policy is not None:
+            assert self._blend_share is not None
+            log_policy = jax.nn.log_softmax(
+                policy_pred / self._blend_temperature, axis=-1
+            )
+            log_blend = jnp.logaddexp(
+                jnp.log1p(-self._blend_share) + jnp.log(other_policy + 1e-9),
+                jnp.log(self._blend_share) + log_policy,
+            )
+            # Illegal moves have a target of 0.
+            cross_entropy = -jnp.sum(policy_targets * log_blend, axis=-1)
+        else:
+            cross_entropy = cast(
+                jax.Array,
+                optax.safe_softmax_cross_entropy(
+                    logits=policy_pred, labels=policy_targets
+                ),
+            )
         if self._loss_type == PolicyLossConfig.CROSS_ENTROPY:
             loss = cross_entropy
         elif self._loss_type == PolicyLossConfig.KL:
